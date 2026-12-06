@@ -22,6 +22,7 @@
 #ifdef HAVE_BOOST_UNIT_TEST_FRAMEWORK
 #include <string>
 #include <vector>
+#include <memory>
 
 #include "DPORDriver.h"
 #include "DPORDriver_test.h"
