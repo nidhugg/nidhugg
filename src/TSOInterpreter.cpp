@@ -288,3 +288,12 @@ void TSOInterpreter::visitInlineAsm(llvm::CallInst &CS, const std::string &asmst
     throw std::logic_error("Unsupported inline assembly: "+asmstr);
   }
 }
+
+void TSOInterpreter::abort() {
+  TB.cancel_replay();
+  for(unsigned i = 0; i < Threads.size(); ++i){
+    TB.mark_unavailable(i);
+    TB.mark_unavailable(i, 0);
+  }
+  clearAllStacks();
+}
