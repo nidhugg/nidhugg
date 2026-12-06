@@ -731,7 +731,7 @@ protected:
   struct obs_sleep {
     struct sleeper {
       IPid pid;
-      const sym_ty *sym;
+      sym_ty sym;
       Option<SymAddrSize> not_if_read;
     };
     std::vector<struct sleeper> sleep;
@@ -796,6 +796,14 @@ protected:
    * the current one, up to the first idx events.
    */
   long double estimate_trace_count(int idx) const;
+  /* Mutate the kind of a symbolic event, from a ROWE type of load to
+   * a memory load, if fst is flushes the pending store to memory.
+   * This is necessary in order to draw happens-before edges
+   * between execution prefix and a sleep set or a wakeup
+   * sequence, without keeping store buffer states.
+   */
+  bool mutate_sleeper(IPid fst_pid, const sym_ty &fst,
+                      IPid snd_pid, sym_ty &snd) const;
 };
 
 #endif

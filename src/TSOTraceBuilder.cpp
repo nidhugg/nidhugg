@@ -1802,7 +1802,7 @@ bool TSOTraceBuilder::obs_sleep::count(IPid p) const {
 void TSOTraceBuilder::obs_sleep_add(struct obs_sleep &sleep,
                                     const Event &e) const{
   for (int k = 0; k < e.sleep.size(); ++k){
-    sleep.sleep.push_back({e.sleep[k], &e.sleep_evs[k], nullptr});
+    sleep.sleep.push_back({e.sleep[k], e.sleep_evs[k], nullptr});
   }
 }
 
@@ -1885,7 +1885,7 @@ TSOTraceBuilder::obs_sleep_wake(struct obs_sleep &sleep,
         }
         /* Now handle write-write races by moving the sleepers to sleep_if */
         for (auto it = sleep.sleep.begin(); it != sleep.sleep.end(); ++it) {
-          if (std::any_of(it->sym->begin(), it->sym->end(),
+          if (std::any_of(it->sym.begin(), it->sym.end(),
                           [&esas](const SymEv &f) {
                             return symev_is_store(f) && f.addr() == esas;
                           })) {
@@ -1898,7 +1898,7 @@ TSOTraceBuilder::obs_sleep_wake(struct obs_sleep &sleep,
   }
 
   for (unsigned i = 0; i < sleep.sleep.size();) {
-    const auto &s = sleep.sleep[i];
+    auto &s = sleep.sleep[i];
     if (s.pid == p) {
       if (s.not_if_read) {
         sleep.must_read.push_back(*s.not_if_read);
@@ -1906,9 +1906,10 @@ TSOTraceBuilder::obs_sleep_wake(struct obs_sleep &sleep,
       } else {
         return obs_wake_res::BLOCK;
       }
-    } else if (do_events_conflict(p, sym, s.pid, *s.sym)){
+    } else if (do_events_conflict(p, sym, s.pid, s.sym)){
       unordered_vector_delete(sleep.sleep, i);
     } else {
+      mutate_sleeper(p, sym, s.pid, s.sym);
       ++i;
     }
   }
@@ -1919,6 +1920,23 @@ TSOTraceBuilder::obs_sleep_wake(struct obs_sleep &sleep,
   } else {
     return obs_wake_res::CONTINUE;
   }
+}
+
+bool TSOTraceBuilder::mutate_sleeper
+(IPid fst_pid, const sym_ty &fst,
+ IPid slp_pid, sym_ty &slp) const {
+  for (const SymEv &fe : fst) {
+    for (SymEv &se : slp) {
+      if (fe.has_addr() && se.has_addr()
+          && fe.addr().overlaps(se.addr())
+          && fst_pid == slp_pid + 1
+          && symev_is_store(fe) && symev_is_rowe(se)) {
+        se.kind = SymEv::LOAD;
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 static void clear_observed(SymEv &e){
@@ -2733,7 +2751,7 @@ void TSOTraceBuilder::race_detect_optimal
      */
     enum { NO, RECURSE, NEXT } skip = NO;
     for (auto child_it = node.begin(); child_it != node.end(); ++child_it) {
-      const sym_ty &child_sym = child_it.branch().sym;
+      sym_ty child_sym = child_it.branch().sym;
       bool found_match = false;
 
       for (auto vei = v.begin(); skip == NO && vei != v.end(); ++vei) {
@@ -2806,6 +2824,8 @@ void TSOTraceBuilder::race_detect_optimal
                                child_it.branch().pid, child_sym)) {
           /* This branch is incompatible, try the next */
           skip = NEXT;
+        } else {
+          mutate_sleeper(ve.pid, ve.sym, child_it.branch().pid, child_sym);
         }
       }
       if (skip == NEXT) { skip = NO; continue; }
