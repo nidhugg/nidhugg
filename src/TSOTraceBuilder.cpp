@@ -1026,7 +1026,7 @@ bool TSOTraceBuilder::load(const SymAddrSize &ml){
   }
 
   if (is_rowe) {
-    if (!record_symbolic(SymEv::RoweLoad(ml))) return false;
+    if (!record_symbolic(SymEv::RoweLoad(ml, ml_writes))) return false;
   } else {
     if (!record_symbolic(SymEv::Load(ml))) return false;
   }
@@ -1930,8 +1930,11 @@ bool TSOTraceBuilder::mutate_sleeper
       if (fe.has_addr() && se.has_addr()
           && fe.addr().overlaps(se.addr())
           && fst_pid == slp_pid + 1
-          && symev_is_store(fe) && symev_is_rowe(se)) {
+          && symev_is_store(fe) && symev_is_rowe(se)
+          && --se.pu_counter <= 0) {
+        assert(se.pu_counter == 0);
         se.kind = SymEv::LOAD;
+        se.pu_counter = se.pending_updates;
         return true;
       }
     }
@@ -2940,7 +2943,17 @@ wakeup_sequence(const Race &race) const{
             if (kiid.get_pid() + 1 == eu.first &&
                 ke.addr().overlaps(eu.second)) {
               ke.kind = SymEv::ROWE_LOAD;
+              ke.pending_updates = ke.pu_counter = 0;
               break;
+            }
+          }
+        }
+        if (symev_is_rowe(ke)) {
+          for (auto &eu : excluded_updates) {
+            if (kiid.get_pid() + 1 == eu.first &&
+                ke.addr().overlaps(eu.second)) {
+              ++ke.pending_updates;
+              ke.pu_counter = ke.pending_updates;
             }
           }
         }
