@@ -190,21 +190,32 @@ bool TSOTraceBuilder::schedule(int *proc, int *aux, int *alt, bool *dryrun){
    * threads.
    */
   const unsigned sz = threads.size();
-  unsigned p;
-  for(p = 1; p < sz; p += 2){ // Loop through auxiliary threads
-    if(threads[p].available && !threads[p].sleeping &&
-       (conf.max_search_depth < 0 || threads[p].last_event_index() < conf.max_search_depth)){
-      threads[p].event_indices.push_back(++prefix_idx);
+  if (conf.dpor_algorithm == Configuration::SOURCE) {
+    for(unsigned p = 1; p < sz; p += 2){ // Loop through auxiliary threads
+      if(threads[p].available && !threads[p].sleeping &&
+        (conf.max_search_depth < 0 || threads[p].last_event_index() < conf.max_search_depth)){
+        threads[p].event_indices.push_back(++prefix_idx);
+        assert(prefix_idx == int(prefix.len()));
+        prefix.push(Branch(IPid(p)),
+                    Event(IID<IPid>(IPid(p),threads[p].last_event_index())));
+        *proc = p/2;
+        *aux = 0;
+        return true;
+      }
+    }
+  }
+  for (unsigned p = 0; p < sz; p += 2) {
+    unsigned q = p + 1;
+    if(threads[q].available && !threads[q].sleeping &&
+       (conf.max_search_depth < 0 || threads[q].last_event_index() < conf.max_search_depth)){
+      threads[q].event_indices.push_back(++prefix_idx);
       assert(prefix_idx == int(prefix.len()));
-      prefix.push(Branch(IPid(p)),
-                  Event(IID<IPid>(IPid(p),threads[p].last_event_index())));
-      *proc = p/2;
+      prefix.push(Branch(IPid(q)),
+                  Event(IID<IPid>(IPid(q),threads[q].last_event_index())));
+      *proc = q/2;
       *aux = 0;
       return true;
     }
-  }
-
-  for(p = 0; p < sz; p += 2){ // Loop through real threads
     if(threads[p].available && !threads[p].sleeping &&
        (conf.max_search_depth < 0 || threads[p].last_event_index() < conf.max_search_depth)){
       threads[p].event_indices.push_back(++prefix_idx);
