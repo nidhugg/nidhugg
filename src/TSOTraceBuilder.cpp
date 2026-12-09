@@ -3151,16 +3151,21 @@ void TSOTraceBuilder::wakeup(Access::Type type, SymAddr ml){
   }
 
 #ifndef NDEBUG
-  if (conf.dpor_algorithm != Configuration::SOURCE) {
-    VecSet<IPid> wakeup_set(wakeup);
-    for (unsigned p = 0; p < threads.size(); ++p){
-      if (!threads[p].sleeping) continue;
-      assert(threads[p].sleep_sym);
-      if (conf.memory_model == Configuration::SC) {
-        assert(bool(wakeup_set.count(p))
-               == do_events_conflict(pid, ev, p, *threads[p].sleep_sym));
+  VecSet<IPid> wakeup_set(wakeup);
+  for (unsigned p = 0; p < threads.size(); ++p){
+    if (!threads[p].sleeping) continue;
+    assert(threads[p].sleep_sym);
+    sym_ty slp_ev = *threads[p].sleep_sym;  // sym copy for mutation
+    if(bool(wakeup_set.count(p)) != do_events_conflict(pid, ev, p, slp_ev)) {
+      if (std::any_of(slp_ev.begin(), slp_ev.end(),
+          [](const SymEv &se) { return se.kind == SymEv::ROWE_LOAD; })) {
+        for (int i = 0; i < prefix_idx; ++i) {
+          if (mutate_sleeper(prefix[i].iid.get_pid(), prefix[i].sym, p, slp_ev))
+            break;
+        }
       }
     }
+    assert(bool(wakeup_set.count(p)) == do_events_conflict(pid, ev, p, slp_ev));
   }
 #endif
 
