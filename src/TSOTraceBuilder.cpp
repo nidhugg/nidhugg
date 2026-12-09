@@ -144,8 +144,7 @@ bool TSOTraceBuilder::schedule(int *proc, int *aux, int *alt, bool *dryrun){
      == prefix[prefix.len()-2].iid.get_pid() &&
      !prefix[prefix.len()-1].may_conflict &&
      prefix[prefix.len()-1].sleep.empty() &&
-     prefix.children_after(prefix.len()-1) == 0 &&
-     threads[prefix[prefix.len()-1].iid.get_pid()].available){
+     prefix.children_after(prefix.len()-1) == 0){
     assert(prefix[prefix.len()-1].wakeup.empty());
     assert(curev().sym.empty()); /* Would need to be copied */
     assert(curbranch().sym.empty()); /* Can't happen */
@@ -1420,6 +1419,16 @@ bool TSOTraceBuilder::fence(){
   IPid ipid = curev().iid.get_pid();
   assert(ipid % 2 == 0);
   assert(threads[ipid].store_buffer.empty());
+  add_happens_after_thread(prefix_idx, ipid+1);
+  return true;
+}
+
+bool TSOTraceBuilder::thread_exit(){
+  curev().may_conflict = true;
+  if (!record_symbolic(SymEv::ThreadExit())) return false;
+  if(dryrun) return true;
+  IPid ipid = curev().iid.get_pid();
+  assert(ipid % 2 == 0);
   add_happens_after_thread(prefix_idx, ipid+1);
   return true;
 }

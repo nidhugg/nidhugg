@@ -645,6 +645,12 @@ bool PSOTraceBuilder::fence(){
   return true;
 }
 
+bool PSOTraceBuilder::thread_exit(){
+  // curnode().may_conflict = true;
+  // if (!record_symbolic(SymEv::ThreadExit())) return false;
+  return true;
+}
+
 bool PSOTraceBuilder::join(int tgt_proc){
   if(dryrun) return true;
   assert(0 <= tgt_proc && tgt_proc < int(proc_to_ipid.size()));

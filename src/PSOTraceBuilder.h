@@ -56,6 +56,7 @@ public:
   NODISCARD bool load(const SymAddrSize &ml) override;
   NODISCARD bool full_memory_conflict() override;
   NODISCARD bool fence() override;
+  NODISCARD bool thread_exit() override;
   NODISCARD bool join(int tgt_proc) override;
   NODISCARD bool mutex_lock(const SymAddrSize &ml) override;
   NODISCARD bool mutex_lock_fail(const SymAddrSize &ml) override;

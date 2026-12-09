@@ -64,6 +64,7 @@ bool SymEv::is_compatible_with(SymEv other) const {
     if (arg.num != other.arg.num) return false;
     break;
   case FULLMEM:
+  case THREAD_EXIT:
   case NONE:
     break;
   default:
@@ -103,6 +104,7 @@ std::string SymEv::to_string(std::function<std::string(int)> pid_str) const {
     case STORE:    return "Store("   + arg.addr.to_string(pid_str)
         + "," + block_to_string(_written, arg.addr.size) + ")";
     case FULLMEM:  return "Fullmem()";
+    case THREAD_EXIT:  return "ThreadExit()";
 
     case M_INIT:   return "MInit("   + arg.addr.to_string(pid_str) + ")";
     case M_LOCK:   return "MLock("   + arg.addr.to_string(pid_str) + ")";
@@ -155,7 +157,7 @@ bool SymEv::has_addr() const {
   case STORE: case UNOBS_STORE:
   case RMW: case XCHG_AWAIT: case CMPXHG: case CMPXHGFAIL:
     return true;
-  case NONE:
+  case NONE: case THREAD_EXIT:
   case FULLMEM: case NONDET:
   case SPAWN: case JOIN:
     return false;
@@ -170,7 +172,7 @@ bool SymEv::has_num() const {
     return true;
   case NONE:
   case C_WAIT: case C_AWAKE:
-  case FULLMEM:
+  case FULLMEM: case THREAD_EXIT:
   case LOAD: case ROWE_LOAD: case LOAD_AWAIT:
   case M_INIT: case M_LOCK: case M_UNLOCK: case M_DELETE:
   case M_TRYLOCK: case M_TRYLOCK_FAIL:
@@ -191,7 +193,7 @@ bool SymEv::has_data() const {
   case SPAWN: case JOIN:
   case NONDET:
   case C_WAIT: case C_AWAKE:
-  case FULLMEM:
+  case FULLMEM: case THREAD_EXIT:
   case LOAD: case ROWE_LOAD: case LOAD_AWAIT:
   case M_INIT: case M_LOCK: case M_UNLOCK: case M_DELETE:
   case M_TRYLOCK: case M_TRYLOCK_FAIL:
@@ -209,7 +211,7 @@ bool SymEv::has_expected() const {
   case SPAWN: case JOIN:
   case NONDET:
   case C_WAIT: case C_AWAKE:
-  case FULLMEM:
+  case FULLMEM: case THREAD_EXIT:
   case LOAD: case ROWE_LOAD: case LOAD_AWAIT:
   case STORE: case UNOBS_STORE:
   case M_INIT: case M_LOCK: case M_UNLOCK: case M_DELETE:
