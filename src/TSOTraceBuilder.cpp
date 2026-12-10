@@ -326,12 +326,7 @@ bool TSOTraceBuilder::reset(){
   }
 
 #ifndef NDEBUG
-  /* The if-statement is just so we can control which test cases need to
-   *  satisfy this assertion for now. Eventually, all should.
-   */
-  if(conf.memory_model == Configuration::SC){
-    check_symev_vclock_equiv();
-  }
+  check_symev_vclock_equiv();
 #endif
 
   int i;
@@ -502,6 +497,36 @@ static std::string events_to_string(const llvm::SmallVectorImpl<SymEv> &e) {
   return res;
 }
 
+static bool symev_is_fence(int pid, const SymEv &e) {
+  if (pid % 2 != 0) return false;
+  switch (e.kind) {
+  case SymEv::FENCE:
+  case SymEv::THREAD_EXIT:
+  case SymEv::STORE:  // atomic store
+  case SymEv::UNOBS_STORE:  //atomic store
+  case SymEv::RMW:
+  case SymEv::XCHG_AWAIT:
+  case SymEv::CMPXHG:
+  case SymEv::M_INIT:
+  case SymEv::M_LOCK:
+  case SymEv::M_TRYLOCK:
+  case SymEv::M_TRYLOCK_FAIL:
+  case SymEv::M_UNLOCK:
+  case SymEv::M_DELETE:
+  case SymEv::C_INIT:
+  case SymEv::C_SIGNAL:
+  case SymEv::C_BRDCST:
+  case SymEv::C_WAIT:
+  case SymEv::C_AWAKE:
+  case SymEv::C_DELETE:
+  case SymEv::SPAWN:
+  case SymEv::JOIN:
+    return true;
+  default:
+    return false;
+  }
+}
+
 #ifndef NDEBUG
 void TSOTraceBuilder::check_symev_vclock_equiv() const {
   /* Check for SymEv<->VClock equivalence
@@ -513,14 +538,17 @@ void TSOTraceBuilder::check_symev_vclock_equiv() const {
    * any pair in 0..i-1. Thus, it is sufficient to check whether i has a
    * conflict with some event k which has a vector clock strictly greater than
    * j.
-   *
-   * TODO: For TSO, we need a SymEv for thread exits in order to properly draw
-   * happens-after edges between them and memory updates from auxiliary threads.
    */
   /* The frontier is the set of events such that e is the first event of pid
    * that happen after the event.
    */
   std::vector<unsigned> frontier;
+  /* We need to have a copy of symbolics for all events, so that we can do
+   * the needed mutations without affecting the rest of reset(). */
+  std::vector<sym_ty> symevs(prefix.len());
+  for (unsigned i = 0; i < prefix.len(); ++i) {
+    symevs[i] = prefix[i].sym;
+  }
   for (unsigned i = 0; i < prefix.len(); ++i) {
     const Event &e = prefix[i];
     const IPid pid = e.iid.get_pid();
@@ -535,21 +563,44 @@ void TSOTraceBuilder::check_symev_vclock_equiv() const {
        */
       break;
     }
+    sym_ty e_sym = e.sym;  // copy for a potential mutation
     for (unsigned j = i-1; j != unsigned(-1); --j) {
+      int jpid = prefix[j].iid.get_pid();
       bool iafterj = false;
       if (prefix[j].iid.get_pid() == pid
-          || do_events_conflict(e, prefix[j])) {
+          || prefix[j].iid == e.origin_iid
+          || do_events_conflict(pid, e_sym, jpid, symevs[j])
+          || std::any_of(e_sym.begin(), e_sym.end(),
+              [pid](const SymEv &ev) { return symev_is_fence(pid, ev); })
+              && pid + 1 == jpid) {
         iafterj = true;
         if (!prev || !prefix[j].clock.leq(prev->clock)) {
           frontier.push_back(j);
         }
       } else if (prev && prefix[j].clock.leq(prev->clock)) {
+        mutate_sleeper(pid, e.sym, jpid, symevs[j]);
         iafterj = true;
       } else {
+        mutate_sleeper(pid, e.sym, jpid, symevs[j]);
         for (unsigned k : frontier) {
           if (prefix[j].clock.leq(prefix[k].clock)) {
             iafterj = true;
             break;
+          }
+        }
+      }
+
+      /* Stepping backwards past an update makes loads coming from
+       * the same process invisible to earlier updates of other threads.
+       * So, mutate it (back) to ROWE. */
+      if (jpid == pid + 1) {
+        for (const SymEv &je : symevs[j]) {
+          for (SymEv &ee : e_sym) {
+            if ((je.kind == SymEv::STORE || je.kind == SymEv::UNOBS_STORE)
+                && (ee.kind == SymEv::LOAD)
+                && je.addr() == ee.addr()) {
+              ee.kind = SymEv::ROWE_LOAD;
+            }
           }
         }
       }
@@ -580,7 +631,7 @@ void TSOTraceBuilder::check_symev_vclock_equiv() const {
                        << ":" << rpad("",2+ipid*2)
                        << rpad(iid_string(k),iid_offs-ipid*2)
                        << " " << rpad(prefix[k].clock.to_string(),clock_offs)
-                       << " " << events_to_string(prefix[k].sym)
+                       << " " << events_to_string(symevs[k])
                        << "\n";
         }
         if(errors.size()){
@@ -2518,6 +2569,7 @@ bool TSOTraceBuilder::do_symevs_conflict
  IPid snd_pid, const SymEv &snd, bool assertion) const {
   assert(fst_pid != snd_pid);
   if (fst.kind == SymEv::NONDET || snd.kind == SymEv::NONDET) return false;
+  if (fst.kind == SymEv::THREAD_EXIT || snd.kind == SymEv::THREAD_EXIT) return false;
   if (fst.kind == SymEv::FULLMEM || snd.kind == SymEv::FULLMEM) return true;
   if (symev_is_load(fst) && symev_is_load(snd)) return false;
   if (symev_is_unobs_store(fst) && symev_is_unobs_store(snd)
@@ -2529,19 +2581,19 @@ bool TSOTraceBuilder::do_symevs_conflict
     return false;
   }
 
-  /* Really crude. Is it enough? */
-  if (fst.has_addr()) {
-    if (snd.has_addr()) {
-      return fst.addr().overlaps(snd.addr())
-          && fst_pid / 2 != snd_pid / 2
-          && (assertion || !symev_is_rowe(fst))
-          && !symev_is_rowe(snd);
-    } else {
-      return false;
+  if (fst.has_addr() && snd.has_addr()) {
+    if (!fst.addr().overlaps(snd.addr())) return false;
+
+    if (fst_pid / 2 != snd_pid / 2) {
+      return (assertion || !symev_is_rowe(fst))
+        && !symev_is_rowe(snd);
     }
-  } else {
-    return false;
+
+    assert(fst_pid + 1 == snd_pid || fst_pid == snd_pid + 1);
+    return fst.addr() != snd.addr()
+        && !symev_is_rowe(fst) && !symev_is_rowe(snd);
   }
+  return false;
 }
 
 bool TSOTraceBuilder::do_events_conflict
