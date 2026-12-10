@@ -136,6 +136,10 @@ bool TSOInterpreter::isFence(llvm::Instruction &I){
 }
 
 void TSOInterpreter::terminate(llvm::Type *RetTy, llvm::GenericValue Result){
+  if (!TB.thread_exit()) {
+    abort();
+    return;
+  }
   if(CurrentThread != 0){
 #if LLVM_VERSION_MAJOR >= 18
     assert(RetTy == llvm::PointerType::get(RetTy->getContext(), 0));
@@ -287,4 +291,13 @@ void TSOInterpreter::visitInlineAsm(llvm::CallInst &CS, const std::string &asmst
   }else{
     throw std::logic_error("Unsupported inline assembly: "+asmstr);
   }
+}
+
+void TSOInterpreter::abort() {
+  TB.cancel_replay();
+  for(unsigned i = 0; i < Threads.size(); ++i){
+    TB.mark_unavailable(i);
+    TB.mark_unavailable(i, 0);
+  }
+  clearAllStacks();
 }

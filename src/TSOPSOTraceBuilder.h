@@ -194,6 +194,10 @@ public:
    * Returns true on success, false if an error has been generated.
    */
   virtual NODISCARD bool fence() = 0;
+  /* Perform a pthread_exit or a return.
+   *
+   * Returns true on success, false if an error has been generated. */
+  virtual NODISCARD bool thread_exit() = 0;
   /* Perform a pthread_join, with the thread (tgt_proc,-1).
    *
    * Returns true on success, false if an error has been generated.

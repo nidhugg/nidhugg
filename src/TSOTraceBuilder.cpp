@@ -144,8 +144,7 @@ bool TSOTraceBuilder::schedule(int *proc, int *aux, int *alt, bool *dryrun){
      == prefix[prefix.len()-2].iid.get_pid() &&
      !prefix[prefix.len()-1].may_conflict &&
      prefix[prefix.len()-1].sleep.empty() &&
-     prefix.children_after(prefix.len()-1) == 0 &&
-     threads[prefix[prefix.len()-1].iid.get_pid()].available){
+     prefix.children_after(prefix.len()-1) == 0){
     assert(prefix[prefix.len()-1].wakeup.empty());
     assert(curev().sym.empty()); /* Would need to be copied */
     assert(curbranch().sym.empty()); /* Can't happen */
@@ -165,7 +164,10 @@ bool TSOTraceBuilder::schedule(int *proc, int *aux, int *alt, bool *dryrun){
         sym_ty expected = curev().sym;
         if (conf.dpor_algorithm == Configuration::OBSERVERS)
           clear_observed(expected);
-        assert(curbranch().sym == expected);
+        assert(curbranch().sym == expected
+               || conf.dpor_algorithm == Configuration::SOURCE
+               && std::any_of(expected.begin(), expected.end(),
+                    [](const SymEv &e) { return e.kind == SymEv::ROWE_LOAD; }));
 #endif
       } else {
         Branch b = curbranch();
@@ -187,21 +189,32 @@ bool TSOTraceBuilder::schedule(int *proc, int *aux, int *alt, bool *dryrun){
    * threads.
    */
   const unsigned sz = threads.size();
-  unsigned p;
-  for(p = 1; p < sz; p += 2){ // Loop through auxiliary threads
-    if(threads[p].available && !threads[p].sleeping &&
-       (conf.max_search_depth < 0 || threads[p].last_event_index() < conf.max_search_depth)){
-      threads[p].event_indices.push_back(++prefix_idx);
+  if (conf.dpor_algorithm == Configuration::SOURCE) {
+    for(unsigned p = 1; p < sz; p += 2){ // Loop through auxiliary threads
+      if(threads[p].available && !threads[p].sleeping &&
+        (conf.max_search_depth < 0 || threads[p].last_event_index() < conf.max_search_depth)){
+        threads[p].event_indices.push_back(++prefix_idx);
+        assert(prefix_idx == int(prefix.len()));
+        prefix.push(Branch(IPid(p)),
+                    Event(IID<IPid>(IPid(p),threads[p].last_event_index())));
+        *proc = p/2;
+        *aux = 0;
+        return true;
+      }
+    }
+  }
+  for (unsigned p = 0; p < sz; p += 2) {
+    unsigned q = p + 1;
+    if(threads[q].available && !threads[q].sleeping &&
+       (conf.max_search_depth < 0 || threads[q].last_event_index() < conf.max_search_depth)){
+      threads[q].event_indices.push_back(++prefix_idx);
       assert(prefix_idx == int(prefix.len()));
-      prefix.push(Branch(IPid(p)),
-                  Event(IID<IPid>(IPid(p),threads[p].last_event_index())));
-      *proc = p/2;
+      prefix.push(Branch(IPid(q)),
+                  Event(IID<IPid>(IPid(q),threads[q].last_event_index())));
+      *proc = q/2;
       *aux = 0;
       return true;
     }
-  }
-
-  for(p = 0; p < sz; p += 2){ // Loop through real threads
     if(threads[p].available && !threads[p].sleeping &&
        (conf.max_search_depth < 0 || threads[p].last_event_index() < conf.max_search_depth)){
       threads[p].event_indices.push_back(++prefix_idx);
@@ -313,12 +326,7 @@ bool TSOTraceBuilder::reset(){
   }
 
 #ifndef NDEBUG
-  /* The if-statement is just so we can control which test cases need to
-   *  satisfy this assertion for now. Eventually, all should.
-   */
-  if(conf.memory_model == Configuration::SC){
-    check_symev_vclock_equiv();
-  }
+  check_symev_vclock_equiv();
 #endif
 
   int i;
@@ -489,6 +497,36 @@ static std::string events_to_string(const llvm::SmallVectorImpl<SymEv> &e) {
   return res;
 }
 
+static bool symev_is_fence(int pid, const SymEv &e) {
+  if (pid % 2 != 0) return false;
+  switch (e.kind) {
+  case SymEv::FENCE:
+  case SymEv::THREAD_EXIT:
+  case SymEv::STORE:  // atomic store
+  case SymEv::UNOBS_STORE:  //atomic store
+  case SymEv::RMW:
+  case SymEv::XCHG_AWAIT:
+  case SymEv::CMPXHG:
+  case SymEv::M_INIT:
+  case SymEv::M_LOCK:
+  case SymEv::M_TRYLOCK:
+  case SymEv::M_TRYLOCK_FAIL:
+  case SymEv::M_UNLOCK:
+  case SymEv::M_DELETE:
+  case SymEv::C_INIT:
+  case SymEv::C_SIGNAL:
+  case SymEv::C_BRDCST:
+  case SymEv::C_WAIT:
+  case SymEv::C_AWAKE:
+  case SymEv::C_DELETE:
+  case SymEv::SPAWN:
+  case SymEv::JOIN:
+    return true;
+  default:
+    return false;
+  }
+}
+
 #ifndef NDEBUG
 void TSOTraceBuilder::check_symev_vclock_equiv() const {
   /* Check for SymEv<->VClock equivalence
@@ -505,6 +543,12 @@ void TSOTraceBuilder::check_symev_vclock_equiv() const {
    * that happen after the event.
    */
   std::vector<unsigned> frontier;
+  /* We need to have a copy of symbolics for all events, so that we can do
+   * the needed mutations without affecting the rest of reset(). */
+  std::vector<sym_ty> symevs(prefix.len());
+  for (unsigned i = 0; i < prefix.len(); ++i) {
+    symevs[i] = prefix[i].sym;
+  }
   for (unsigned i = 0; i < prefix.len(); ++i) {
     const Event &e = prefix[i];
     const IPid pid = e.iid.get_pid();
@@ -519,21 +563,44 @@ void TSOTraceBuilder::check_symev_vclock_equiv() const {
        */
       break;
     }
+    sym_ty e_sym = e.sym;  // copy for a potential mutation
     for (unsigned j = i-1; j != unsigned(-1); --j) {
+      int jpid = prefix[j].iid.get_pid();
       bool iafterj = false;
       if (prefix[j].iid.get_pid() == pid
-          || do_events_conflict(e, prefix[j])) {
+          || prefix[j].iid == e.origin_iid
+          || do_events_conflict(pid, e_sym, jpid, symevs[j])
+          || std::any_of(e_sym.begin(), e_sym.end(),
+              [pid](const SymEv &ev) { return symev_is_fence(pid, ev); })
+              && pid + 1 == jpid) {
         iafterj = true;
         if (!prev || !prefix[j].clock.leq(prev->clock)) {
           frontier.push_back(j);
         }
       } else if (prev && prefix[j].clock.leq(prev->clock)) {
+        mutate_sleeper(pid, e.sym, jpid, symevs[j]);
         iafterj = true;
       } else {
+        mutate_sleeper(pid, e.sym, jpid, symevs[j]);
         for (unsigned k : frontier) {
           if (prefix[j].clock.leq(prefix[k].clock)) {
             iafterj = true;
             break;
+          }
+        }
+      }
+
+      /* Stepping backwards past an update makes loads coming from
+       * the same process invisible to earlier updates of other threads.
+       * So, mutate it (back) to ROWE. */
+      if (jpid == pid + 1) {
+        for (const SymEv &je : symevs[j]) {
+          for (SymEv &ee : e_sym) {
+            if ((je.kind == SymEv::STORE || je.kind == SymEv::UNOBS_STORE)
+                && (ee.kind == SymEv::LOAD)
+                && je.addr() == ee.addr()) {
+              ee.kind = SymEv::ROWE_LOAD;
+            }
           }
         }
       }
@@ -564,7 +631,7 @@ void TSOTraceBuilder::check_symev_vclock_equiv() const {
                        << ":" << rpad("",2+ipid*2)
                        << rpad(iid_string(k),iid_offs-ipid*2)
                        << " " << rpad(prefix[k].clock.to_string(),clock_offs)
-                       << " " << events_to_string(prefix[k].sym)
+                       << " " << events_to_string(symevs[k])
                        << "\n";
         }
         if(errors.size()){
@@ -1006,13 +1073,55 @@ bool TSOTraceBuilder::xchg_await_fail(const SymData &sd, AwaitCond cond) {
 }
 
 bool TSOTraceBuilder::load(const SymAddrSize &ml){
-  if (!record_symbolic(SymEv::Load(ml))) return false;
+  IPid ipid = dryrun
+              ? prefix[prefix_idx+1].sleep[dry_sleepers-1]
+              : curev().iid.get_pid();
+
+  bool is_rowe = false;
+  unsigned ml_writes = 0;
+  for(int i = int(threads[ipid].store_buffer.size())-1; 0 <= i; --i){
+    if(threads[ipid].store_buffer[i].ml.overlaps(ml)){
+      is_rowe = true;
+      ++ml_writes;
+    }
+  }
+
+  if (is_rowe) {
+    if (!record_symbolic(SymEv::RoweLoad(ml, ml_writes))) return false;
+  } else {
+    if (!record_symbolic(SymEv::Load(ml))) return false;
+  }
+
+  if(dryrun){
+    assert(prefix_idx+1 < int(prefix.len()));
+    assert(dry_sleepers <= prefix[prefix_idx+1].sleep.size());
+    IPid pid = prefix[prefix_idx+1].sleep[dry_sleepers-1];
+    VecSet<SymAddr> &A = threads[pid].sleep_accesses_r;
+    for(SymAddr b : ml){
+      A.insert(b);
+    }
+    return true;
+  }
+
+  curev().may_conflict = true;
+
+  if (is_rowe) {
+    for(int i = int(threads[ipid].store_buffer.size())-1; 0 <= i; --i){
+      if(threads[ipid].store_buffer[i].ml.overlaps(ml)){
+        assert(threads[ipid].store_buffer[i].ml == ml);
+        threads[ipid].store_buffer[i].last_rowe = prefix_idx;
+        break;
+      }
+    }
+    return true;
+  }
+
   do_load(ml);
   return true;
 }
 
 void TSOTraceBuilder::do_load(const SymAddrSize &ml){
-  if(dryrun){
+  if(dryrun){   // for cmpxhg
     assert(prefix_idx+1 < int(prefix.len()));
     assert(dry_sleepers <= prefix[prefix_idx+1].sleep.size());
     IPid pid = prefix[prefix_idx+1].sleep[dry_sleepers-1];
@@ -1022,17 +1131,7 @@ void TSOTraceBuilder::do_load(const SymAddrSize &ml){
     }
     return;
   }
-  curev().may_conflict = true;
   IPid ipid = curev().iid.get_pid();
-
-  /* Check if this is a ROWE */
-  for(int i = int(threads[ipid].store_buffer.size())-1; 0 <= i; --i){
-    if(threads[ipid].store_buffer[i].ml.addr == ml.addr){
-      /* ROWE */
-      threads[ipid].store_buffer[i].last_rowe = prefix_idx;
-      return;
-    }
-  }
 
   /* Load from memory */
   VecSet<int> seen_accesses;
@@ -1063,6 +1162,7 @@ void TSOTraceBuilder::do_load(const SymAddrSize &ml){
 
 bool TSOTraceBuilder::compare_exchange
 (const SymData &sd, const SymData::block_type expected, bool success){
+  curev().may_conflict = true;
   if(success){
     if (!record_symbolic(SymEv::CmpXhg(sd, expected))) return false;
     do_load(sd.get_ref());
@@ -1366,10 +1466,22 @@ void TSOTraceBuilder::observe_memory(SymAddr ml, ByteInfo &m,
 }
 
 bool TSOTraceBuilder::fence(){
+  curev().may_conflict = true;
+  if (!sym_idx && !record_symbolic(SymEv::Fence())) return false;
   if(dryrun) return true;
   IPid ipid = curev().iid.get_pid();
   assert(ipid % 2 == 0);
   assert(threads[ipid].store_buffer.empty());
+  add_happens_after_thread(prefix_idx, ipid+1);
+  return true;
+}
+
+bool TSOTraceBuilder::thread_exit(){
+  curev().may_conflict = true;
+  if (!record_symbolic(SymEv::ThreadExit())) return false;
+  if(dryrun) return true;
+  IPid ipid = curev().iid.get_pid();
+  assert(ipid % 2 == 0);
   add_happens_after_thread(prefix_idx, ipid+1);
   return true;
 }
@@ -1763,7 +1875,7 @@ bool TSOTraceBuilder::obs_sleep::count(IPid p) const {
 void TSOTraceBuilder::obs_sleep_add(struct obs_sleep &sleep,
                                     const Event &e) const{
   for (int k = 0; k < e.sleep.size(); ++k){
-    sleep.sleep.push_back({e.sleep[k], &e.sleep_evs[k], nullptr});
+    sleep.sleep.push_back({e.sleep[k], e.sleep_evs[k], nullptr});
   }
 }
 
@@ -1778,30 +1890,17 @@ void unordered_vector_delete(std::vector<T> &vec, std::size_t pos) {
 
 void
 TSOTraceBuilder::obs_sleep_wake(struct obs_sleep &sleep, const Event &e) const{
-  if (conf.memory_model == Configuration::TSO) {
-    assert(!conf.commute_rmws);
-    if (e.wakeup.size()) {
-      for (unsigned i = 0; i < sleep.sleep.size();) {
-        if (e.wakeup.count(sleep.sleep[i].pid)) {
-          unordered_vector_delete(sleep.sleep, i);
-        } else {
-          ++i;
-        }
-      }
-    }
-  } else {
-    sym_ty sym = e.sym;
-    if (conf.dpor_algorithm == Configuration::OBSERVERS) {
-      /* A tricky part to this is that we must clear observers from the events
-       * we use to wake */
-      clear_observed(sym);
-    }
-#ifndef NDEBUG
-    obs_wake_res res =
-#endif
-      obs_sleep_wake(sleep, e.iid.get_pid(), sym);
-    assert(res != obs_wake_res::BLOCK);
+  sym_ty sym = e.sym;
+  if (conf.dpor_algorithm == Configuration::OBSERVERS) {
+    /* A tricky part to this is that we must clear observers from the events
+     * we use to wake */
+    clear_observed(sym);
   }
+#ifndef NDEBUG
+  obs_wake_res res =
+#endif
+    obs_sleep_wake(sleep, e.iid.get_pid(), sym);
+  assert(res != obs_wake_res::BLOCK);
 }
 
 static bool symev_does_load(const SymEv &e) {
@@ -1809,6 +1908,10 @@ static bool symev_does_load(const SymEv &e) {
     || e.kind == SymEv::CMPXHG || e.kind == SymEv::CMPXHGFAIL
     || e.kind == SymEv::LOAD_AWAIT || e.kind == SymEv::XCHG_AWAIT
     || e.kind == SymEv::FULLMEM;
+}
+
+static bool symev_is_rowe(const SymEv &e) {
+  return e.kind == SymEv::ROWE_LOAD;
 }
 
 TSOTraceBuilder::obs_wake_res
@@ -1841,7 +1944,7 @@ TSOTraceBuilder::obs_sleep_wake(struct obs_sleep &sleep,
         }
         /* Now handle write-write races by moving the sleepers to sleep_if */
         for (auto it = sleep.sleep.begin(); it != sleep.sleep.end(); ++it) {
-          if (std::any_of(it->sym->begin(), it->sym->end(),
+          if (std::any_of(it->sym.begin(), it->sym.end(),
                           [&esas](const SymEv &f) {
                             return symev_is_store(f) && f.addr() == esas;
                           })) {
@@ -1854,7 +1957,7 @@ TSOTraceBuilder::obs_sleep_wake(struct obs_sleep &sleep,
   }
 
   for (unsigned i = 0; i < sleep.sleep.size();) {
-    const auto &s = sleep.sleep[i];
+    auto &s = sleep.sleep[i];
     if (s.pid == p) {
       if (s.not_if_read) {
         sleep.must_read.push_back(*s.not_if_read);
@@ -1862,9 +1965,10 @@ TSOTraceBuilder::obs_sleep_wake(struct obs_sleep &sleep,
       } else {
         return obs_wake_res::BLOCK;
       }
-    } else if (do_events_conflict(p, sym, s.pid, *s.sym)){
+    } else if (do_events_conflict(p, sym, s.pid, s.sym)){
       unordered_vector_delete(sleep.sleep, i);
     } else {
+      mutate_sleeper(p, sym, s.pid, s.sym);
       ++i;
     }
   }
@@ -1875,6 +1979,26 @@ TSOTraceBuilder::obs_sleep_wake(struct obs_sleep &sleep,
   } else {
     return obs_wake_res::CONTINUE;
   }
+}
+
+bool TSOTraceBuilder::mutate_sleeper
+(IPid fst_pid, const sym_ty &fst,
+ IPid slp_pid, sym_ty &slp) const {
+  for (const SymEv &fe : fst) {
+    for (SymEv &se : slp) {
+      if (fe.has_addr() && se.has_addr()
+          && fe.addr().overlaps(se.addr())
+          && fst_pid == slp_pid + 1
+          && symev_is_store(fe) && symev_is_rowe(se)
+          && --se.pu_counter <= 0) {
+        assert(se.pu_counter == 0);
+        se.kind = SymEv::LOAD;
+        se.pu_counter = se.pending_updates;
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 static void clear_observed(SymEv &e){
@@ -2122,6 +2246,7 @@ void TSOTraceBuilder::see_events(const VecSet<int> &seen_accesses){
   for(int i : seen_accesses){
     if(i < 0) continue;
     if (i == prefix_idx) continue;
+    if (prefix[i].iid.get_pid() / 2 == curev().iid.get_pid() / 2) continue;
     add_noblock_race(i);
   }
 }
@@ -2136,7 +2261,7 @@ void TSOTraceBuilder::see_event_pairs
 void TSOTraceBuilder::add_noblock_race(int event){
   assert(0 <= event);
   assert(event < prefix_idx);
-  assert(do_events_conflict(event, prefix_idx));
+  assert(do_events_conflict(event, prefix_idx, true));
 
   std::vector<Race> &races = curev().races;
   if (races.size()) {
@@ -2416,14 +2541,14 @@ bool TSOTraceBuilder::record_symbolic(SymEv event){
   return true;
 }
 
-bool TSOTraceBuilder::do_events_conflict(int i, int j) const{
-  return do_events_conflict(prefix[i], prefix[j]);
+bool TSOTraceBuilder::do_events_conflict(int i, int j, bool assertion) const{
+  return do_events_conflict(prefix[i], prefix[j], assertion);
 }
 
 bool TSOTraceBuilder::do_events_conflict
-(const Event &fst, const Event &snd) const{
+(const Event &fst, const Event &snd, bool assertion) const{
   return do_events_conflict(fst.iid.get_pid(), fst.sym,
-                            snd.iid.get_pid(), snd.sym);
+                            snd.iid.get_pid(), snd.sym, assertion);
 }
 
 static bool symev_has_pid(const SymEv &e) {
@@ -2432,7 +2557,7 @@ static bool symev_has_pid(const SymEv &e) {
 
 static bool symev_is_load(const SymEv &e) {
   return e.kind == SymEv::LOAD || e.kind == SymEv::CMPXHGFAIL
-    || e.kind == SymEv::LOAD_AWAIT;
+    || e.kind == SymEv::LOAD_AWAIT || e.kind == SymEv::ROWE_LOAD;
 }
 
 static bool symev_is_unobs_store(const SymEv &e) {
@@ -2441,8 +2566,10 @@ static bool symev_is_unobs_store(const SymEv &e) {
 
 bool TSOTraceBuilder::do_symevs_conflict
 (IPid fst_pid, const SymEv &fst,
- IPid snd_pid, const SymEv &snd) const {
+ IPid snd_pid, const SymEv &snd, bool assertion) const {
+  assert(fst_pid != snd_pid);
   if (fst.kind == SymEv::NONDET || snd.kind == SymEv::NONDET) return false;
+  if (fst.kind == SymEv::THREAD_EXIT || snd.kind == SymEv::THREAD_EXIT) return false;
   if (fst.kind == SymEv::FULLMEM || snd.kind == SymEv::FULLMEM) return true;
   if (symev_is_load(fst) && symev_is_load(snd)) return false;
   if (symev_is_unobs_store(fst) && symev_is_unobs_store(snd)
@@ -2454,26 +2581,29 @@ bool TSOTraceBuilder::do_symevs_conflict
     return false;
   }
 
-  /* Really crude. Is it enough? */
-  if (fst.has_addr()) {
-    if (snd.has_addr()) {
-      return fst.addr().overlaps(snd.addr());
-    } else {
-      return false;
+  if (fst.has_addr() && snd.has_addr()) {
+    if (!fst.addr().overlaps(snd.addr())) return false;
+
+    if (fst_pid / 2 != snd_pid / 2) {
+      return (assertion || !symev_is_rowe(fst))
+        && !symev_is_rowe(snd);
     }
-  } else {
-    return false;
+
+    assert(fst_pid + 1 == snd_pid || fst_pid == snd_pid + 1);
+    return fst.addr() != snd.addr()
+        && !symev_is_rowe(fst) && !symev_is_rowe(snd);
   }
+  return false;
 }
 
 bool TSOTraceBuilder::do_events_conflict
 (IPid fst_pid, const sym_ty &fst,
- IPid snd_pid, const sym_ty &snd) const{
+ IPid snd_pid, const sym_ty &snd, bool assertion) const{
   if (fst_pid == snd_pid) return true;
   for (const SymEv &fe : fst) {
     if (symev_has_pid(fe) && fe.num() == (snd_pid / 2)) return true;
     for (const SymEv &se : snd) {
-      if (do_symevs_conflict(fst_pid, fe, snd_pid, se)) {
+      if (do_symevs_conflict(fst_pid, fe, snd_pid, se, assertion)) {
         return true;
       }
     }
@@ -2684,7 +2814,7 @@ void TSOTraceBuilder::race_detect_optimal
      */
     enum { NO, RECURSE, NEXT } skip = NO;
     for (auto child_it = node.begin(); child_it != node.end(); ++child_it) {
-      const sym_ty &child_sym = child_it.branch().sym;
+      sym_ty child_sym = child_it.branch().sym;
       bool found_match = false;
 
       for (auto vei = v.begin(); skip == NO && vei != v.end(); ++vei) {
@@ -2757,6 +2887,8 @@ void TSOTraceBuilder::race_detect_optimal
                                child_it.branch().pid, child_sym)) {
           /* This branch is incompatible, try the next */
           skip = NEXT;
+        } else {
+          mutate_sleeper(ve.pid, ve.sym, child_it.branch().pid, child_sym);
         }
       }
       if (skip == NEXT) { skip = NO; continue; }
@@ -2837,6 +2969,18 @@ wakeup_sequence(const Race &race) const{
   VClock<IPid> exclude_clock
     (std::vector<int>(threads.size(), std::numeric_limits<int>::max()));
 
+  std::vector<std::pair<IPid, SymAddrSize>> excluded_updates;
+  auto record_excluded_upd = [&](int idx) {
+    if (conf.memory_model == Configuration::TSO) {
+      for (auto &se : prefix[idx].sym) {
+        if (symev_is_store(se)) {
+          excluded_updates.push_back({prefix[idx].iid.get_pid(), se.addr()});
+        }
+      }
+    }
+  };
+  record_excluded_upd(i);
+
   for (int k = i + 1; k < int(prefix.len()); ++k){
     assert(exclude == exclude_end || int_fast64_t(*exclude) >= k);
       const IID<IPid> &kiid = prefix[k].iid;
@@ -2847,10 +2991,34 @@ wakeup_sequence(const Race &race) const{
       exclude_clock[kiid.get_pid()]
         = std::min(exclude_clock[kiid.get_pid()], kiid.get_index());
       ++exclude;
+      record_excluded_upd(k);
     } else if (prefix[k].clock.intersects_below(exclude_clock)) {
+      record_excluded_upd(k);
       /* continue */
     } else if (!first.clock.leq(prefix[k].clock)) {
-      v.emplace_back(branch_with_symbolic_data(k));
+      auto symbranch = branch_with_symbolic_data(k);
+      for (auto &ke : symbranch.sym) {
+        if (ke.kind == SymEv::LOAD) {
+          for (auto &eu : excluded_updates) {
+            if (kiid.get_pid() + 1 == eu.first &&
+                ke.addr().overlaps(eu.second)) {
+              ke.kind = SymEv::ROWE_LOAD;
+              ke.pending_updates = ke.pu_counter = 0;
+              break;
+            }
+          }
+        }
+        if (symev_is_rowe(ke)) {
+          for (auto &eu : excluded_updates) {
+            if (kiid.get_pid() + 1 == eu.first &&
+                ke.addr().overlaps(eu.second)) {
+              ++ke.pending_updates;
+              ke.pu_counter = ke.pending_updates;
+            }
+          }
+        }
+      }
+      v.emplace_back(symbranch);
     } else if (race.kind == Race::OBSERVED && k != j) {
       if (!std::any_of(observers.begin(), observers.end(),
                        [this,k](const Event* o){
@@ -2862,6 +3030,8 @@ wakeup_sequence(const Race &race) const{
           notobs.emplace_back(branch_with_symbolic_data(k));
         }
       }
+    } else if (first.clock.leq(prefix[k].clock)) {
+      record_excluded_upd(k);
     }
   }
   if (race.kind == Race::NONBLOCK) {
@@ -3044,16 +3214,21 @@ void TSOTraceBuilder::wakeup(Access::Type type, SymAddr ml){
   }
 
 #ifndef NDEBUG
-  if (conf.dpor_algorithm != Configuration::SOURCE) {
-    VecSet<IPid> wakeup_set(wakeup);
-    for (unsigned p = 0; p < threads.size(); ++p){
-      if (!threads[p].sleeping) continue;
-      assert(threads[p].sleep_sym);
-      if (conf.memory_model == Configuration::SC) {
-        assert(bool(wakeup_set.count(p))
-               == do_events_conflict(pid, ev, p, *threads[p].sleep_sym));
+  VecSet<IPid> wakeup_set(wakeup);
+  for (unsigned p = 0; p < threads.size(); ++p){
+    if (!threads[p].sleeping) continue;
+    assert(threads[p].sleep_sym);
+    sym_ty slp_ev = *threads[p].sleep_sym;  // sym copy for mutation
+    if(bool(wakeup_set.count(p)) != do_events_conflict(pid, ev, p, slp_ev)) {
+      if (std::any_of(slp_ev.begin(), slp_ev.end(),
+          [](const SymEv &se) { return se.kind == SymEv::ROWE_LOAD; })) {
+        for (int i = 0; i < prefix_idx; ++i) {
+          if (mutate_sleeper(prefix[i].iid.get_pid(), prefix[i].sym, p, slp_ev))
+            break;
+        }
       }
     }
+    assert(bool(wakeup_set.count(p)) == do_events_conflict(pid, ev, p, slp_ev));
   }
 #endif
 

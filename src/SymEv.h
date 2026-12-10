@@ -41,8 +41,12 @@ struct SymEv {
 
     LOAD,
     LOAD_AWAIT,
+    ROWE_LOAD,
     STORE,
+
     FULLMEM, /* Observe & clobber everything */
+    THREAD_EXIT,
+    FENCE,
 
     RMW,
     XCHG_AWAIT,
@@ -87,12 +91,16 @@ struct SymEv {
   } arg2;
   bool _rmw_result_used;
   SymData::block_type _expected, _written;
+  int pending_updates;
+  int pu_counter;
 
   SymEv() : kind(NONE) {}
   static SymEv None() { return {NONE, {}}; }
   static SymEv Nondet(int count) { return {NONDET, count}; }
 
   static SymEv Load(SymAddrSize addr) { return {LOAD, addr}; }
+  static SymEv RoweLoad(SymAddrSize addr) { return {ROWE_LOAD, addr}; }
+  static SymEv RoweLoad(SymAddrSize addr, int pu) { return {ROWE_LOAD, addr, pu}; }
   static SymEv LoadAwait(SymAddrSize addr, AwaitCond cond) {
     return {LOAD_AWAIT, addr, std::move(cond)};
   }
@@ -111,6 +119,8 @@ struct SymEv {
     return {CMPXHGFAIL, addr, expected};
   }
   static SymEv Fullmem() { return {FULLMEM, {}}; }
+  static SymEv ThreadExit() { return {THREAD_EXIT, {}}; }
+  static SymEv Fence() { return {FENCE, {}}; }
 
   static SymEv MInit(SymAddrSize addr) { return {M_INIT, addr}; }
   static SymEv MLock(SymAddrSize addr) { return {M_LOCK, addr}; }
@@ -178,6 +188,8 @@ struct SymEv {
 
 private:
   SymEv(enum kind kind, union arg arg) : kind(kind), arg(arg) {}
+  SymEv(enum kind kind, union arg arg, int pu)
+    : kind(kind), arg(arg), pending_updates(pu), pu_counter(pu) {}
   SymEv(enum kind kind, union arg arg, AwaitCond cond)
     : kind(kind), arg(arg), arg2(cond.op),
     _expected(std::move(cond.operand)) {}

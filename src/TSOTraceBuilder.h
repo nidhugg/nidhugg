@@ -72,6 +72,7 @@ public:
     override;
   NODISCARD bool full_memory_conflict() override;
   NODISCARD bool fence() override;
+  NODISCARD bool thread_exit() override;
   NODISCARD bool join(int tgt_proc) override;
   NODISCARD bool mutex_lock(const SymAddrSize &ml) override;
   NODISCARD bool mutex_lock_fail(const SymAddrSize &ml) override;
@@ -631,13 +632,13 @@ protected:
    */
   void add_lock_fail_race(int event);
   /* Check if two events in the current prefix are in conflict. */
-  bool do_events_conflict(int i, int j) const;
-  bool do_events_conflict(const Event &fst, const Event &snd) const;
+  bool do_events_conflict(int i, int j, bool assertion = false) const;
+  bool do_events_conflict(const Event &fst, const Event &snd, bool assertion = false) const;
   /* Check if two symbolic events conflict. */
   bool do_events_conflict(IPid fst_pid, const sym_ty &fst,
-                          IPid snd_pid, const sym_ty &snd) const;
+                          IPid snd_pid, const sym_ty &snd, bool assertion = false) const;
   bool do_symevs_conflict(IPid fst_pid, const SymEv &fst,
-                          IPid snd_pid, const SymEv &snd) const;
+                          IPid snd_pid, const SymEv &snd, bool assertion = false) const;
   /* Check if events fst and snd are in an observed race with thd as an
    * observer.
    */
@@ -731,7 +732,7 @@ protected:
   struct obs_sleep {
     struct sleeper {
       IPid pid;
-      const sym_ty *sym;
+      sym_ty sym;
       Option<SymAddrSize> not_if_read;
     };
     std::vector<struct sleeper> sleep;
@@ -767,11 +768,6 @@ protected:
   /* Performs the second half of a sleep set step, removing sleepers that
    * were identified as waking after event e.
    *
-   * This overload is a workaround for having the obs_sleep sets work
-   * correctly under TSO without a full symbolic conflict detection
-   * implementation (as required for Optimal-DPOR), as obs_sleep now is
-   * used even for Source-DPOR.
-   *
    * As this overload is only used on events that have already been
    * executed, it will never block, and thus has no return value.
    */
@@ -796,6 +792,14 @@ protected:
    * the current one, up to the first idx events.
    */
   long double estimate_trace_count(int idx) const;
+  /* Mutate the kind of a symbolic event, from a ROWE type of load to
+   * a memory load, if fst is the event that flushes the pending
+   * store to memory. This is necessary in order to draw happens-before
+   * edges between execution prefix and a sleep set or a wakeup
+   * sequence, without keeping store buffer states.
+   */
+  bool mutate_sleeper(IPid fst_pid, const sym_ty &fst,
+                      IPid snd_pid, sym_ty &snd) const;
 };
 
 #endif

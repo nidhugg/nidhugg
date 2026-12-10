@@ -57,6 +57,7 @@ protected:
   virtual bool isFence(llvm::Instruction &I);
   virtual bool checkRefuse(llvm::Instruction &I);
   virtual void terminate(llvm::Type *RetTy, llvm::GenericValue Result);
+  virtual void abort();
 
   /* Additional information for a thread, supplementing the
    * information in Interpreter::Thread.

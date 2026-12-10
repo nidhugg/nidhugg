@@ -472,6 +472,12 @@ bool RFSCTraceBuilder::fence(){
   return true;
 }
 
+bool RFSCTraceBuilder::thread_exit(){
+  curev().may_conflict = true;
+  if (!record_symbolic(SymEv::ThreadExit())) return false;
+  return true;
+}
+
 bool RFSCTraceBuilder::join(int tgt_proc){
   curev().may_conflict = true;
   if (!record_symbolic(SymEv::Join(tgt_proc))) return false;
