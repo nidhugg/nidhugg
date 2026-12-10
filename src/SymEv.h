@@ -43,8 +43,10 @@ struct SymEv {
     LOAD_AWAIT,
     ROWE_LOAD,
     STORE,
+
     FULLMEM, /* Observe & clobber everything */
     THREAD_EXIT,
+    FENCE,
 
     RMW,
     XCHG_AWAIT,
@@ -118,6 +120,7 @@ struct SymEv {
   }
   static SymEv Fullmem() { return {FULLMEM, {}}; }
   static SymEv ThreadExit() { return {THREAD_EXIT, {}}; }
+  static SymEv Fence() { return {FENCE, {}}; }
 
   static SymEv MInit(SymAddrSize addr) { return {M_INIT, addr}; }
   static SymEv MLock(SymAddrSize addr) { return {M_LOCK, addr}; }
